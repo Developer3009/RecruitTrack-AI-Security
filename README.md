@@ -37,3 +37,9 @@ The current detector is a documented keyword baseline suitable for a local MVP a
 cd backend
 PYTHONPATH=. pytest -q
 ```
+
+## Kaggle detector training
+
+Open [the Kaggle training notebook](./notebooks/train_prompt_injection_detector.ipynb) in Kaggle. Add a Kaggle Secret named `HF_TOKEN` and enable notebook access; the notebook reads it through Kaggle's secret manager and never embeds or prints it. It downloads `deepset/prompt-injections` directly from Hugging Face, trains XLM-RoBERTa, evaluates on the dataset's official test split, and exports a model ZIP plus metrics manifest.
+
+The public dataset is small and English-only; it is a baseline, not validated for multilingual resume screening or real hiring decisions. Verify the dataset card/license before use and expand evaluation with appropriately licensed, synthetic or consented multilingual examples.
