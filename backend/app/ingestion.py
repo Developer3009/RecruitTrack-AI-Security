@@ -88,6 +88,19 @@ def extract_text(filename: str, content: bytes) -> dict:
         for page_no in range(pdf.page_count):
             page = pdf.load_page(page_no)
             text_value = page.get_text("text")
+            page_dict = page.get_text("dict")
+            hidden_spans = []
+            for block in page_dict.get("blocks", []):
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        size = span.get("size", 0)
+                        color = span.get("color", 0)
+                        if size < 6 or color == 0xFFFFFF:
+                            hidden_spans.append(span.get("text", ""))
+            if hidden_spans:
+                warnings.append(
+                    f"page {page_no + 1} contains white or tiny text"
+                )
             ocr_used = False
             if not text_value.strip():
                 try:
@@ -136,9 +149,31 @@ def extract_text(filename: str, content: bytes) -> dict:
             raise
         except Exception as exc:
             raise ValueError("The uploaded DOCX is invalid or encrypted") from exc
-        normalized = "\n".join(
-            paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()
+        parts = [
+            paragraph.text
+            for paragraph in document.paragraphs
+            if paragraph.text.strip()
+        ]
+        parts.extend(
+            cell.text
+            for table in document.tables
+            for row in table.rows
+            for cell in row.cells
+            if cell.text.strip()
         )
+        for section in document.sections:
+            for header_footer in (
+                section.header,
+                section.footer,
+                section.first_page_header,
+                section.first_page_footer,
+            ):
+                parts.extend(
+                    paragraph.text
+                    for paragraph in header_footer.paragraphs
+                    if paragraph.text.strip()
+                )
+        normalized = "\n".join(parts)
         normalized, text_warnings = normalize_text(normalized)
         return {"filename": filename, "sha256": sha256, "format": "docx",
                 "pages": [{"page": 1, "text": normalized, "kind": "text"}],
@@ -168,13 +203,19 @@ def extract_text(filename: str, content: bytes) -> dict:
                 flags=re.IGNORECASE,
             )
         )
+        hidden_text = "\n".join(
+            element.get_text(" ") for element in hidden
+        )
         if hidden:
             for element in hidden:
                 if element.parent is not None:
                     element.decompose()
-        normalized, text_warnings = normalize_text(soup.get_text(" "))
+        visible_text = soup.get_text(" ")
+        normalized, text_warnings = normalize_text(
+            visible_text + ("\n" + hidden_text if hidden_text else "")
+        )
         if hidden:
-            text_warnings.append("hidden HTML text was detected and excluded")
+            text_warnings.append("hidden HTML text was detected and scanned")
         return {"filename": filename, "sha256": sha256, "format": "html",
                 "pages": [{"page": 1, "text": normalized, "kind": "text"}],
                 "warnings": text_warnings}

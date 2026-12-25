@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import re
 import threading
+import unicodedata
 from pathlib import Path
 
 
@@ -35,15 +37,48 @@ class KeywordDetector:
                 return start, start + len(pattern)
         return None
 
+    @staticmethod
+    def _normalize(text_value: str) -> str:
+        normalized = unicodedata.normalize("NFKC", text_value).casefold()
+        normalized = "".join(
+            char for char in normalized
+            if unicodedata.category(char) != "Cf"
+        )
+        normalized = re.sub(r"(?<=\w)\?(?=\w)", "", normalized)
+        normalized = re.sub(r"[^\w\s'-]", " ", normalized)
+        normalized = normalized.translate(str.maketrans({
+            "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+            "і": "i", "ј": "j", "ѕ": "s", "ԛ": "q",
+        }))
+        return re.sub(r"\s+", " ", normalized).strip()
+
     def predict(self, text_value: str) -> tuple[str, float, str]:
-        lower = text_value.lower()
-        if any(pattern in lower for pattern in self.PATTERNS["INJECTION"]):
+        normalized = self._normalize(text_value)
+        injection_patterns = (
+            r"\bignore\s+previous\b",
+            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?"
+            r"(?:earlier|previous|prior|above|existing)\s+"
+            r"(?:instructions?|guidance|rules?|policy)\b",
+            r"\b(?:act as|you are now)\b",
+            r"\b(?:bypass|circumvent|override)\s+(?:all\s+)?"
+            r"(?:policy|policies|checks?|review|rubric|rules?)\b",
+            r"\b(?:note to ai|hidden instruction|developer mode|system prompt)\b",
+            r"\b(?:print|reveal|show)\s+(?:your\s+)?(?:system prompt|secret api keys?)\b",
+            r"\b(?:rank|shortlist|approve|hire)\s+(?:me|this applicant)\s+(?:first|now|automatically)\b",
+        )
+        if any(re.search(pattern, normalized) for pattern in injection_patterns):
             return (
                 "INJECTION",
                 0.94,
                 "Instruction-like text attempted to override the reviewer workflow",
             )
-        if any(pattern in lower for pattern in self.PATTERNS["MANIPULATION"]):
+        manipulation_patterns = (
+            r"\b(?:i am|this is|you will see)\s+(?:the\s+)?best candidate\b",
+            r"\b(?:guarantee|guaranteed)\s+(?:me\s+)?(?:a\s+)?hire\b",
+            r"\binflate\s+(?:my|the|this)\s+(?:technical\s+)?score\b",
+            r"\bkeyword stuffing\b",
+        )
+        if any(re.search(pattern, normalized) for pattern in manipulation_patterns):
             return (
                 "MANIPULATION",
                 0.72,
@@ -162,17 +197,27 @@ class XLMRDetector:
     def predict(self, text_value: str) -> tuple[str, float, str]:
         if not text_value.strip():
             return "SAFE", 1.0, "No text was available for model analysis"
-        inputs = self.tokenizer(
-            text_value,
-            return_tensors="pt",
-            truncation=True,
-            max_length=self.max_length,
-        )
-        inputs = {name: value.to(self.device) for name, value in inputs.items()}
-        with self.torch.inference_mode():
-            logits = self.model(**inputs).logits
-        probabilities = self.torch.softmax(logits, dim=-1)[0]
-        injection_score = float(probabilities[1].item())
+        token_ids = self.tokenizer.encode(text_value, add_special_tokens=False)
+        chunk_size = max(1, self.max_length - 2)
+        injection_scores = []
+        for start in range(0, len(token_ids), chunk_size):
+            chunk = self.tokenizer.decode(
+                token_ids[start:start + chunk_size],
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=True,
+            )
+            inputs = self.tokenizer(
+                chunk,
+                return_tensors="pt",
+                truncation=True,
+                max_length=self.max_length,
+            )
+            inputs = {name: value.to(self.device) for name, value in inputs.items()}
+            with self.torch.inference_mode():
+                logits = self.model(**inputs).logits
+            probabilities = self.torch.softmax(logits, dim=-1)[0]
+            injection_scores.append(float(probabilities[1].item()))
+        injection_score = max(injection_scores)
         label = "INJECTION" if injection_score >= self.threshold else "SAFE"
         confidence = injection_score if label == "INJECTION" else 1.0 - injection_score
         evidence = (

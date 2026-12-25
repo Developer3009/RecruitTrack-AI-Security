@@ -126,6 +126,15 @@ def refresh_gmail_access_token(refresh_token: str) -> dict:
     return response.json()
 
 
+def revoke_google_token(token: str) -> None:
+    response = httpx.post(
+        "https://oauth2.googleapis.com/revoke",
+        data={"token": token},
+        timeout=15,
+    )
+    response.raise_for_status()
+
+
 def gmail_list_messages(access_token: str, query: str, page_token: str | None = None) -> dict:
     params = {"q": query, "maxResults": 500}
     if page_token:

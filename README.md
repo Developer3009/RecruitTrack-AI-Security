@@ -518,10 +518,10 @@ Trained via [`notebooks/train_prompt_injection_detector.ipynb`](./notebooks/trai
 | Metric | Value | Notes |
 | :--- | :---: | :--- |
 | **Validation Threshold** | `0.89` | Selected on validation split |
-| **Test F1** | `0.957` | 116 held-out examples (`56 SAFE`, `60 INJECTION`) |
+| **Test F1** | `0.91` | 116 held-out examples (`56 SAFE`, `60 INJECTION`) |
 | **Precision** | `1.000` | `0` false positives |
-| **Recall** | `0.917` | `55` true positives, `5` false negatives |
-| **Accuracy** | `0.957` | Confusion matrix (TN / FP / FN / TP): `56 / 0 / 5 / 55` |
+| **Recall** | `0.83` | `50` true positives, `10` false negatives |
+| **Accuracy** | `0.91` | Confusion matrix (TN / FP / FN / TP): `56 / 0 / 10 / 50` |
 
 > **Caveat:** The public baseline dataset is small and English-only with conflicting upstream license claims (`CC-BY-4.0` / `Apache-2.0`). It is a research baseline—not validated for multilingual screening or production hiring decisions.
 
@@ -535,20 +535,19 @@ RecruitTrack-AI-Security/
 │   ├── app/
 │   │   ├── agent/               # Runtime, checkpoints, and hash-only tracing
 │   │   ├── prompts/             # Versioned prompts + SHA-256 manifest.json
-│   │   ├── rag/                 # Policy retriever
 │   │   ├── detector.py          # Keyword baseline & verified XLM-R adapter
 │   │   ├── ingestion.py         # Bounded multi-format + OCR extraction
 │   │   ├── llm_adapters.py      # Isolated Ollama Reader & NVIDIA Writer
 │   │   ├── mail_providers.py    # Gmail & Microsoft OAuth helpers
 │   │   ├── mail_sync.py         # Inbox scanning & review queue sync
 │   │   ├── model_router.py      # Model routing layer
-│   │   ├── redis_queue.py       # Redis queue integration
 │   │   ├── tool_registry.py     # Explicit agent tool allowlist
 │   │   └── main.py              # FastAPI app, DB schema, auth & routes
 │   ├── evals/                   # Detector evaluation harness & JSONL cases
 │   ├── tests/                   # Backend pytest suite
 │   ├── Dockerfile
 │   ├── requirements.txt
+│   ├── requirements.lock.txt
 │   └── requirements-model.txt   # Optional PyTorch / Transformers deps
 ├── frontend/
 │   ├── public/                  # Static assets including workflow graphic
@@ -571,7 +570,7 @@ RecruitTrack-AI-Security/
 | **Jobs & Applicants** | `GET /api/dashboard/summary` • `GET/POST /api/jobs` • `GET/POST /api/applicants` |
 | **Documents & Analysis** | `POST /api/applications/{id}/documents` • `POST /api/documents/{id}/analyse` • `GET /api/documents/{id}/analysis` • `GET /api/processing/status` |
 | **Approvals & Audit** | `GET /api/approvals` • `POST /api/approvals/{proposal_id}/{decision}` • `GET /api/audit-events` |
-| **Mailbox & Agent** | `GET /api/oauth/{provider}/start` • `GET /api/oauth/{provider}/callback` • `GET /api/mailbox/status` • `POST /api/mailbox/gmail/sync` • `DELETE /api/mailbox/gmail` • `GET /api/mailbox/review-queue` • `POST /api/mailbox/review-queue/{item_id}/assign` • `GET /api/job-application-emails` • `POST /api/job-application-emails/{id}/confirm\|ignore` • `POST /api/mailbox/agent/process` • `GET /api/agent/runs` • `POST /api/webhooks/{provider}` |
+| **Mailbox & Agent** | `POST /api/oauth/{provider}/start` • `GET /api/oauth/{provider}/callback` • `GET /api/mailbox/status` • `POST /api/mailbox/gmail/sync` • `DELETE /api/mailbox/gmail` • `GET /api/mailbox/review-queue` • `POST /api/mailbox/review-queue/{item_id}/assign` • `GET /api/job-application-emails` • `POST /api/job-application-emails/{id}/confirm\|ignore` • `POST /api/mailbox/agent/process` • `GET /api/agent/runs` • `POST /api/webhooks/{provider}` |
 | **Email Drafts** | `POST /api/applications/{id}/email-drafts` • `GET /api/email-drafts` • `POST /api/email-drafts/{id}/approve` • `POST /api/email-drafts/{id}/send` *(disabled)* |
 | **Monitoring** | `GET /api/monitoring` • `POST /api/monitoring/events` • `POST /api/monitoring/issues` • `DELETE /api/monitoring/issues/{id}` |
 

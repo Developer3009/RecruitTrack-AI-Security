@@ -109,6 +109,10 @@ function trackMonitoringEvent(event) {
     body: JSON.stringify(payload),
   }).then((response) => {
     if (!response.ok) {
+      if (response.status === 401 && token) {
+        sessionStorage.removeItem('access_token')
+        window.dispatchEvent(new Event('recruittrack:unauthorized'))
+      }
       console.warn(`Monitoring event was not recorded (HTTP ${response.status}).`)
     }
   }).catch(() => {
@@ -116,7 +120,7 @@ function trackMonitoringEvent(event) {
   })
 }
 
-async function api(path, options) {
+export async function api(path, options) {
   const headers = new Headers(options?.headers || {})
   const token = sessionStorage.getItem('access_token')
   if (token) headers.set('Authorization', `Bearer ${token}`)
@@ -343,6 +347,7 @@ function App() {
   }
 
   const signOut = () => {
+    void api('/api/auth/logout', { method: 'POST' })
     trackMonitoringEvent({
       event_type: 'session_ended',
       summary: 'User signed out',
@@ -354,6 +359,19 @@ function App() {
     setAuthUser(null)
     navigate('/login', { replace: true })
   }
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      sessionStorage.removeItem('access_token')
+      sessionStorage.removeItem(MONITORING_SESSION_KEY)
+      sessionStorage.removeItem(MONITORING_STARTED_KEY)
+      sessionStorage.removeItem('post_login_path')
+      setAuthUser(null)
+      navigate('/login', { replace: true })
+    }
+    window.addEventListener('recruittrack:unauthorized', handleUnauthorized)
+    return () => window.removeEventListener('recruittrack:unauthorized', handleUnauthorized)
+  }, [navigate])
 
   const toggleTheme = () => {
     setDarkMode((current) => {
@@ -1319,7 +1337,10 @@ function EmailSecurity() {
   const startOAuth = async (provider) => {
     setOauthError('')
     try {
-      const result = await api(`/api/oauth/${provider}/start`, { credentials: 'include' })
+      const result = await api(`/api/oauth/${provider}/start`, {
+        method: 'POST',
+        credentials: 'include',
+      })
       window.location.assign(result.authorization_url)
     } catch (err) {
       setOauthError(err.message)

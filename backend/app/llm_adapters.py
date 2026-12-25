@@ -62,7 +62,7 @@ class OllamaReader:
             "certifications, missing evidence, and source evidence. Do not infer facts. "
             "For every fact in skills, education, projects, certifications, and experience, "
             "include an exact source quote in evidence with page, type, and value. Candidate text:\n"
-            f"{normalized_text[:30000]}"
+            f"{normalized_text}"
         )
         payload = {
             "model": self.model,

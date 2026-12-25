@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlencode
 from uuid import UUID
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -59,8 +60,8 @@ if DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace(
         "postgresql://", "postgresql+psycopg://", 1
     )
-SECRET_KEY = os.getenv("JWT_SECRET", "development-only-change-before-deploy")
-DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() in {"1", "true", "yes"}
+SECRET_KEY = os.getenv("JWT_SECRET", "")
+DEMO_MODE = os.getenv("DEMO_MODE", "false").strip().lower() in {"1", "true", "yes"}
 READER_BACKEND = os.getenv("READER_BACKEND", "deterministic").strip().lower()
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./private_uploads"))
@@ -97,6 +98,13 @@ def enforce_auth_rate_limit(identifier: str) -> None:
             timestamps.popleft()
         if len(timestamps) >= AUTH_RATE_LIMIT:
             raise HTTPException(429, "Too many authentication attempts; please try again later.")
+def record_auth_failure(identifier: str) -> None:
+    now = time.monotonic()
+    cutoff = now - AUTH_RATE_WINDOW_SECONDS
+    with _auth_rate_lock:
+        timestamps = _auth_rate_buckets[identifier]
+        while timestamps and timestamps[0] < cutoff:
+            timestamps.popleft()
         timestamps.append(now)
 if not 60 <= GMAIL_SYNC_INTERVAL_SECONDS <= 86400:
     raise RuntimeError("GMAIL_SYNC_INTERVAL_SECONDS must be between 60 and 86400.")
@@ -191,7 +199,8 @@ MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MB for JSON API requests
 
 @app.middleware("http")
 async def limit_request_body(request: Request, call_next):
-    if request.method in {"POST", "PUT", "PATCH"}:
+    upload_path = re.fullmatch(r"/api/applications/[^/]+/documents", request.url.path)
+    if request.method in {"POST", "PUT", "PATCH"} and not upload_path:
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
@@ -237,7 +246,8 @@ async def authenticate_api_request(request: Request, call_next):
             claims = jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
             email = claims.get("sub")
             org_id = claims.get("org_id")
-            if not email:
+            jti = claims.get("jti")
+            if not email or not jti:
                 raise JWTError("Token subject is missing")
         except JWTError:
             return JSONResponse({"detail": "Invalid or expired access token"}, status_code=401)
@@ -252,10 +262,19 @@ async def authenticate_api_request(request: Request, call_next):
                 }).mappings().first()
         if not user:
             return JSONResponse({"detail": "User account is no longer active"}, status_code=401)
+        with engine.connect() as conn:
+            session = conn.execute(text("""SELECT jti FROM auth_sessions
+                WHERE jti=:jti AND user_id=:user_id AND revoked_at IS NULL
+                  AND expires_at > :now"""), {
+                    "jti": jti, "user_id": user["id"], "now": utcnow(),
+            }).first()
+        if not session:
+            return JSONResponse({"detail": "Access token has been revoked"}, status_code=401)
         user_dict = dict(user)
         if org_id and not user_dict.get("organization_id"):
             user_dict["organization_id"] = org_id
         request.state.user = user_dict
+        request.state.jti = jti
         if (
             request.method in {"POST", "PUT", "PATCH", "DELETE"}
             and user["role"] == "auditor"
@@ -269,7 +288,7 @@ async def authenticate_api_request(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';",
     )
     if path.startswith("/api/auth/"):
         response.headers["Cache-Control"] = "no-store"
@@ -279,6 +298,26 @@ async def authenticate_api_request(request: Request, call_next):
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat()
+
+
+def encrypt_file_content(content: bytes) -> bytes:
+    key = os.getenv("FILE_ENCRYPTION_KEY") or os.getenv("MAIL_TOKEN_ENCRYPTION_KEY", "")
+    if not key:
+        raise RuntimeError("FILE_ENCRYPTION_KEY is not configured")
+    try:
+        return Fernet(key.encode()).encrypt(content)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("FILE_ENCRYPTION_KEY is invalid") from exc
+
+
+def decrypt_file_content(content: bytes) -> bytes:
+    key = os.getenv("FILE_ENCRYPTION_KEY") or os.getenv("MAIL_TOKEN_ENCRYPTION_KEY", "")
+    if not key:
+        raise RuntimeError("FILE_ENCRYPTION_KEY is not configured")
+    try:
+        return Fernet(key.encode()).decrypt(content)
+    except (InvalidToken, TypeError, ValueError) as exc:
+        raise RuntimeError("Stored file cannot be decrypted") from exc
 
 
 def purge_monitoring_history():
@@ -300,10 +339,13 @@ def init_db():
     statements = [
         """CREATE TABLE IF NOT EXISTS oauth_states (
             id TEXT PRIMARY KEY, provider TEXT, state TEXT UNIQUE,
-            redirect_uri TEXT, created_at TEXT)""",
+            redirect_uri TEXT, organization_id TEXT, actor_id TEXT, created_at TEXT)""",
         """CREATE TABLE IF NOT EXISTS auth_login_codes (
             code_hash TEXT PRIMARY KEY, email TEXT, expires_at TEXT,
             created_at TEXT)""",
+        """CREATE TABLE IF NOT EXISTS auth_sessions (
+            jti TEXT PRIMARY KEY, user_id TEXT, organization_id TEXT,
+            expires_at TEXT, revoked_at TEXT, created_at TEXT)""",
         """CREATE TABLE IF NOT EXISTS mailbox_messages (
             id TEXT PRIMARY KEY, provider TEXT, message_id TEXT,
             status TEXT, payload_hash TEXT, received_at TEXT,
@@ -333,7 +375,7 @@ def init_db():
             id TEXT PRIMARY KEY, application_id TEXT, template_id TEXT,
             recipient TEXT, subject TEXT, body TEXT, content_hash TEXT,
             status TEXT, approver_id TEXT, provider_message_id TEXT,
-            created_at TEXT)""",
+            creator_id TEXT, organization_id TEXT, created_at TEXT)""",
         """CREATE TABLE IF NOT EXISTS processing_jobs (
             id TEXT PRIMARY KEY, job_type TEXT, resource_id TEXT,
             status TEXT, queue_depth INTEGER, error TEXT, started_at TEXT,
@@ -397,12 +439,24 @@ def init_db():
             ON monitoring_events(session_id)""",
         """CREATE INDEX IF NOT EXISTS idx_monitoring_issues_created_at
             ON monitoring_issues(created_at)""",
+        """CREATE TRIGGER IF NOT EXISTS audit_events_append_only_update
+            BEFORE UPDATE ON audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'audit events are append-only');
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS audit_events_append_only_delete
+            BEFORE DELETE ON audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'audit events are append-only');
+            END""",
     ]
     with engine.begin() as conn:
         for statement in statements:
             conn.execute(text(statement))
     # Backward compatibility: add organization_id to existing tables
     alter_statements = [
+        "ALTER TABLE oauth_states ADD COLUMN organization_id TEXT",
+        "ALTER TABLE oauth_states ADD COLUMN actor_id TEXT",
         "ALTER TABLE users ADD COLUMN organization_id TEXT",
         "ALTER TABLE jobs ADD COLUMN organization_id TEXT",
         "ALTER TABLE applicants ADD COLUMN organization_id TEXT",
@@ -419,6 +473,8 @@ def init_db():
         "ALTER TABLE action_proposals ADD COLUMN organization_id TEXT",
         "ALTER TABLE approvals ADD COLUMN organization_id TEXT",
         "ALTER TABLE audit_events ADD COLUMN organization_id TEXT",
+        "ALTER TABLE email_drafts ADD COLUMN creator_id TEXT",
+        "ALTER TABLE email_drafts ADD COLUMN organization_id TEXT",
     ]
     for stmt in alter_statements:
         try:
@@ -445,6 +501,7 @@ def init_db():
                 google_oauth_enabled = bool(
                     os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET")
                 )
+                org_id = os.getenv("BOOTSTRAP_ORGANIZATION_ID", "org-1")
                 if (email or password) and not google_oauth_enabled:
                     if not email or len(password) < 16:
                         raise RuntimeError(
@@ -711,10 +768,35 @@ def validate_reader_evidence(reader: dict, segments: list[tuple]) -> None:
             raise ValueError("Reader evidence value is not present in its cited source quote")
 
 
+def skill_claimed(segment: str, skill: str, start: int) -> bool:
+    prefix = segment[max(0, start - 45):start].casefold()
+    if re.search(r"\b(?:never|not|no)\s+(?:used?|have|had|worked\s+with|experience\s+with)\s*$", prefix):
+        return False
+    if re.search(r"\b(?:never|not)\s+(?:used?|have|had)\s*$", prefix):
+        return False
+    return True
+
+
 def create_token(email: str, org_id: str | None = None):
-    claims = {"sub": email, "exp": datetime.now(timezone.utc) + timedelta(hours=12)}
+    jti = str(uuid.uuid4())
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    claims = {"sub": email, "jti": jti, "exp": expires_at}
     if org_id:
         claims["org_id"] = org_id
+    with engine.begin() as conn:
+        user = conn.execute(text("""SELECT id,organization_id FROM users
+            WHERE email=:email AND (:org IS NULL OR organization_id=:org)"""), {
+                "email": email, "org": org_id,
+        }).mappings().first()
+        if not user:
+            raise RuntimeError("Cannot issue a token for an unknown user")
+        conn.execute(text("""INSERT INTO auth_sessions
+            (jti,user_id,organization_id,expires_at,revoked_at,created_at)
+            VALUES (:jti,:user,:org,:expires,NULL,:now)"""), {
+                "jti": jti, "user": user["id"],
+                "org": user["organization_id"], "expires": expires_at.isoformat(),
+                "now": utcnow(),
+        })
     return jwt.encode(claims, SECRET_KEY, algorithm="HS256")
 
 
@@ -728,14 +810,26 @@ def current_user(request: Request | None = None):
     return {"id": "system", "role": "system"}
 
 
+def require_role(request: Request, *roles: str):
+    user = current_user(request)
+    if user["role"] not in roles:
+        raise HTTPException(403, f"Required role: {' or '.join(roles)}")
+    return user
+
+
 def audit(actor_id: str, event_type: str, resource_type: str, resource_id: str, metadata: dict):
     with engine.begin() as conn:
+        organization_id = conn.execute(text(
+            "SELECT organization_id FROM users WHERE id=:actor"
+        ), {"actor": actor_id}).scalar()
         conn.execute(text("""INSERT INTO audit_events
-            (id, actor_id, event_type, resource_type, resource_id, metadata, created_at)
-            VALUES (:id,:actor,:type,:rtype,:rid,:meta,:now)"""), {
+            (id, actor_id, event_type, resource_type, resource_id, metadata,
+             organization_id, created_at)
+            VALUES (:id,:actor,:type,:rtype,:rid,:meta,:org,:now)"""), {
                 "id": str(uuid.uuid4()), "actor": actor_id, "type": event_type,
                 "rtype": resource_type, "rid": resource_id,
-                "meta": json.dumps(metadata), "now": utcnow(),
+                "meta": json.dumps(metadata), "org": organization_id,
+                "now": utcnow(),
         })
 
 
@@ -824,8 +918,9 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/api/oauth/{provider}/start")
+@app.post("/api/oauth/{provider}/start")
 def oauth_start(provider: str, request: Request):
+    user = require_role(request, "admin")
     if provider not in {"gmail", "microsoft"}:
         raise HTTPException(404, "Unknown mailbox provider")
     state = secrets.token_urlsafe(32)
@@ -835,10 +930,11 @@ def oauth_start(provider: str, request: Request):
     )
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO oauth_states
-            (id,provider,state,redirect_uri,created_at)
-            VALUES (:id,:provider,:state,:redirect,:now)"""), {
+            (id,provider,state,redirect_uri,organization_id,actor_id,created_at)
+            VALUES (:id,:provider,:state,:redirect,:org,:actor,:now)"""), {
                 "id": str(uuid.uuid4()), "provider": provider, "state": state,
-                "redirect": redirect_uri, "now": utcnow(),
+                "redirect": redirect_uri, "org": user["organization_id"],
+                "actor": user["id"], "now": utcnow(),
         })
     try:
         url = gmail_authorize_url(state, redirect_uri) if provider == "gmail" \
@@ -1000,6 +1096,7 @@ def confirm_job_application_email(
             conn,
             email_row["sender"] or "",
             job_id,
+            user["organization_id"],
         )
         if not created:
             raise HTTPException(422, "The email sender does not contain a valid address")
@@ -1014,6 +1111,13 @@ def confirm_job_application_email(
         })
         if updated.rowcount != 1:
             raise HTTPException(409, "Application email was reviewed concurrently")
+        conn.execute(text("""UPDATE resume_review_queue
+            SET application_id=:application
+            WHERE provider_message_id=:message
+              AND status='pending_review'"""), {
+                "application": application_id,
+                "message": email_row["provider_message_id"],
+        })
 
     audit(user["id"], "mailbox.application_email.confirmed", "application",
           application_id, {"job_id": job_id, "message_id": email_row["provider_message_id"]})
@@ -1050,8 +1154,13 @@ def ignore_job_application_email(email_id: str, request: Request):
 
 @app.delete("/api/mailbox/gmail")
 def gmail_disconnect(request: Request):
-    user = current_user(request)
-    disconnect_gmail(engine)
+    user = require_role(request, "admin")
+    try:
+        disconnect_gmail(engine, os.getenv("MAIL_TOKEN_ENCRYPTION_KEY", ""))
+    except MailboxError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Google token revocation failed") from exc
     audit(user["id"], "mailbox.gmail.disconnected", "mailbox", "gmail", {})
     return {"connected": False}
 
@@ -1079,8 +1188,9 @@ def assign_mailbox_resume(
             WHERE id=:id AND status='pending_review'"""), {
                 "id": item_id,
         }).mappings().first()
-        application = conn.execute(text("SELECT id FROM applications WHERE id=:id"), {
-            "id": payload.application_id,
+        application = conn.execute(text("""SELECT id FROM applications
+            WHERE id=:id AND organization_id=:org"""), {
+            "id": payload.application_id, "org": user["organization_id"],
         }).first()
     if not item:
         raise HTTPException(404, "Resume is no longer awaiting review")
@@ -1105,13 +1215,14 @@ def assign_mailbox_resume(
         if updated.rowcount != 1:
             raise HTTPException(409, "Resume has already been assigned")
         conn.execute(text("""INSERT INTO documents
-            (id,application_id,storage_key,filename,sha256,page_count,status,created_at)
-            VALUES (:id,:application,:key,:filename,:sha,0,'uploaded',:now)"""), {
+            (id,application_id,storage_key,filename,sha256,page_count,status,organization_id,created_at)
+            VALUES (:id,:application,:key,:filename,:sha,0,'uploaded',:org,:now)"""), {
                 "id": document_id,
                 "application": payload.application_id,
                 "key": storage_key,
                 "filename": item["filename"],
                 "sha": item["sha256"],
+                "org": user["organization_id"],
                 "now": utcnow(),
         })
         conn.execute(text("""UPDATE mailbox_messages SET status='processed'
@@ -1394,7 +1505,7 @@ def google_login_exchange(request: Request):
     if not user:
         raise HTTPException(401, "Google sign-in account is no longer active")
     response = JSONResponse({
-        "access_token": create_token(user["email"]),
+        "access_token": create_token(user["email"], user["organization_id"]),
         "user": {
             key: user[key]
             for key in ("id", "email", "display_name", "role")
@@ -1482,6 +1593,7 @@ def login(request: Request, payload: LoginRequest):
         email = payload.email.strip().lower()
         row = conn.execute(text("SELECT * FROM users WHERE email=:email"), {"email": email}).mappings().first()
     if not row or not pwd_context.verify(payload.password, row["password_hash"]):
+        record_auth_failure(f"login:{client_host}")
         raise HTTPException(status_code=401, detail="Invalid email or password")
     user_org_id = row.get("organization_id")
     return {
@@ -1553,20 +1665,41 @@ def me(request: Request):
     return {k: user[k] for k in ("id", "email", "display_name", "role")}
 
 
+@app.post("/api/auth/logout")
+def logout(request: Request):
+    user = current_user(request)
+    jti = getattr(request.state, "jti", None)
+    if not jti:
+        raise HTTPException(401, "Authentication required")
+    with engine.begin() as conn:
+        updated = conn.execute(text("""UPDATE auth_sessions
+            SET revoked_at=:now WHERE jti=:jti AND user_id=:user
+              AND revoked_at IS NULL"""), {
+                "jti": jti, "user": user["id"], "now": utcnow(),
+        })
+    if updated.rowcount != 1:
+        raise HTTPException(401, "Access token has already been revoked")
+    return {"logged_out": True}
+
+
 @app.get("/api/dashboard/summary")
-def dashboard_summary():
+def dashboard_summary(request: Request):
+    user = current_user(request)
+    org_id = user["organization_id"]
     with engine.connect() as conn:
-        jobs = conn.execute(text("SELECT COUNT(*) FROM jobs")).scalar()
-        applicants = conn.execute(text("SELECT COUNT(*) FROM applicants")).scalar()
-        pending = conn.execute(text("SELECT COUNT(*) FROM action_proposals WHERE status='pending'")).scalar()
+        jobs = conn.execute(text("SELECT COUNT(*) FROM jobs WHERE organization_id=:org"), {"org": org_id}).scalar()
+        applicants = conn.execute(text("SELECT COUNT(*) FROM applicants WHERE organization_id=:org"), {"org": org_id}).scalar()
+        pending = conn.execute(text("SELECT COUNT(*) FROM action_proposals WHERE status='pending' AND organization_id=:org"), {"org": org_id}).scalar()
         documents_scanned = conn.execute(
-            text("SELECT COUNT(*) FROM documents WHERE status='analysed'")
+            text("SELECT COUNT(*) FROM documents WHERE status='analysed' AND organization_id=:org"),
+            {"org": org_id},
         ).scalar()
         queued_mail = conn.execute(
             text("SELECT COUNT(*) FROM mailbox_messages WHERE status='queued'")
         ).scalar()
         pending_drafts = conn.execute(
-            text("SELECT COUNT(*) FROM email_drafts WHERE status='pending'")
+            text("SELECT COUNT(*) FROM email_drafts WHERE status='pending' AND organization_id=:org"),
+            {"org": org_id},
         ).scalar()
     return {
         "jobs": jobs, "applicants": applicants, "pendingApprovals": pending,
@@ -1576,9 +1709,13 @@ def dashboard_summary():
 
 
 @app.get("/api/jobs")
-def list_jobs():
+def list_jobs(request: Request):
+    user = current_user(request)
     with engine.connect() as conn:
-        rows = conn.execute(text("SELECT * FROM jobs ORDER BY created_at DESC")).mappings().all()
+        rows = conn.execute(text("""SELECT * FROM jobs
+            WHERE organization_id=:org ORDER BY created_at DESC"""), {
+                "org": user["organization_id"],
+        }).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -1588,24 +1725,29 @@ def create_job(payload: JobRequest, request: Request):
     job_id = str(uuid.uuid4())
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO jobs
-            (id,title,department,location,description,required_skills,preferred_skills,screening_rubric,status,created_at)
-            VALUES (:id,:title,:department,:location,:description,:required,:preferred,:rubric,'active',:now)"""), {
+            (id,title,department,location,description,required_skills,preferred_skills,screening_rubric,status,organization_id,created_at)
+            VALUES (:id,:title,:department,:location,:description,:required,:preferred,:rubric,'active',:org,:now)"""), {
                 "id": job_id, "title": payload.title, "department": payload.department,
                 "location": payload.location, "description": payload.description,
                 "required": json.dumps(payload.required_skills),
                 "preferred": json.dumps(payload.preferred_skills),
-                "rubric": json.dumps(payload.screening_rubric), "now": utcnow(),
+                "rubric": json.dumps(payload.screening_rubric),
+                "org": user["organization_id"], "now": utcnow(),
         })
     audit(user["id"], "job.created", "job", job_id, {"title": payload.title})
     return {"id": job_id}
 
 
 @app.get("/api/applicants")
-def list_applicants():
+def list_applicants(request: Request):
+    user = current_user(request)
     with engine.connect() as conn:
         rows = conn.execute(text("""SELECT a.*, ap.id AS application_id, j.title AS job_title
             FROM applicants a LEFT JOIN applications ap ON ap.applicant_id=a.id
-            LEFT JOIN jobs j ON j.id=ap.job_id ORDER BY a.created_at DESC""")).mappings().all()
+            LEFT JOIN jobs j ON j.id=ap.job_id
+            WHERE a.organization_id=:org AND ap.organization_id=:org
+              AND j.organization_id=:org
+            ORDER BY a.created_at DESC"""), {"org": user["organization_id"]}).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -1616,24 +1758,85 @@ def create_applicant(payload: ApplicantRequest, request: Request):
     application_id = str(uuid.uuid4())
     with engine.begin() as conn:
         job_exists = conn.execute(
-            text("SELECT 1 FROM jobs WHERE id=:id"), {"id": payload.job_id}
+            text("SELECT 1 FROM jobs WHERE id=:id AND organization_id=:org"),
+            {"id": payload.job_id, "org": user["organization_id"]},
         ).first()
         if not job_exists:
             raise HTTPException(404, "Job not found")
-        conn.execute(text("INSERT INTO applicants (id,name,email,phone,status,created_at) VALUES (:id,:name,:email,:phone,'new',:now)"), {
+        conn.execute(text("INSERT INTO applicants (id,name,email,phone,status,organization_id,created_at) VALUES (:id,:name,:email,:phone,'new',:org,:now)"), {
             "id": applicant_id, "name": payload.name, "email": payload.email,
-            "phone": payload.phone, "now": utcnow(),
+            "phone": payload.phone, "org": user["organization_id"], "now": utcnow(),
         })
-        conn.execute(text("INSERT INTO applications (id,applicant_id,job_id,status,created_at) VALUES (:id,:app,:job,'submitted',:now)"), {
-            "id": application_id, "app": applicant_id, "job": payload.job_id, "now": utcnow(),
+        conn.execute(text("INSERT INTO applications (id,applicant_id,job_id,status,organization_id,created_at) VALUES (:id,:app,:job,'submitted',:org,:now)"), {
+            "id": application_id, "app": applicant_id, "job": payload.job_id,
+            "org": user["organization_id"], "now": utcnow(),
         })
     audit(user["id"], "applicant.created", "applicant", applicant_id, {"name": payload.name})
     return {"id": applicant_id, "application_id": application_id}
 
 
+@app.delete("/api/applicants/{applicant_id}")
+def delete_applicant(applicant_id: str, request: Request):
+    user = require_role(request, "admin")
+    org_id = user["organization_id"]
+    with engine.begin() as conn:
+        applicant = conn.execute(text("""SELECT id FROM applicants
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": applicant_id, "org": org_id,
+        }).first()
+        if not applicant:
+            raise HTTPException(404, "Applicant not found")
+        application_ids = [
+            row[0] for row in conn.execute(text("""SELECT id FROM applications
+                WHERE applicant_id=:id AND organization_id=:org"""), {
+                    "id": applicant_id, "org": org_id,
+            }).all()
+        ]
+        document_rows = []
+        for application_id in application_ids:
+            document_rows.extend(conn.execute(text("""SELECT id,storage_key FROM documents
+                WHERE application_id=:app AND organization_id=:org"""), {
+                    "app": application_id, "org": org_id,
+            }).mappings().all())
+        for document in document_rows:
+            document_id = document["id"]
+            conn.execute(text("DELETE FROM security_findings WHERE document_id=:id"), {"id": document_id})
+            conn.execute(text("DELETE FROM reader_results WHERE document_id=:id"), {"id": document_id})
+            proposal_ids = [
+                row[0] for row in conn.execute(text(
+                    "SELECT id FROM action_proposals WHERE document_id=:id"
+                ), {"id": document_id}).all()
+            ]
+            for proposal_id in proposal_ids:
+                conn.execute(text("DELETE FROM approvals WHERE proposal_id=:id"), {
+                    "id": proposal_id,
+                })
+            conn.execute(text("DELETE FROM action_proposals WHERE document_id=:id"), {"id": document_id})
+        for application_id in application_ids:
+            conn.execute(text("DELETE FROM email_drafts WHERE application_id=:id"), {
+                "id": application_id,
+            })
+            conn.execute(text("DELETE FROM documents WHERE application_id=:id"), {
+                "id": application_id,
+            })
+        conn.execute(text("DELETE FROM applications WHERE applicant_id=:id AND organization_id=:org"), {
+            "id": applicant_id, "org": org_id,
+        })
+        conn.execute(text("DELETE FROM applicants WHERE id=:id AND organization_id=:org"), {
+            "id": applicant_id, "org": org_id,
+        })
+    for document in document_rows:
+        (UPLOAD_DIR / document["storage_key"]).unlink(missing_ok=True)
+    audit(user["id"], "applicant.deleted", "applicant", applicant_id, {})
+    return {"deleted": True, "id": applicant_id}
+
+
 @app.post("/api/applications/{application_id}/documents")
 async def upload_document(application_id: str, request: Request, file: UploadFile = File(...)):
     user = current_user(request)
+    suffix = Path(file.filename or "upload").suffix.lower()
+    if suffix not in {".pdf", ".docx"}:
+        raise HTTPException(400, "Only PDF and DOCX resumes are accepted")
     content = await file.read(15 * 1024 * 1024 + 1)
     if len(content) > 15 * 1024 * 1024:
         raise HTTPException(413, "File exceeds 15 MB")
@@ -1645,48 +1848,88 @@ async def upload_document(application_id: str, request: Request, file: UploadFil
         raise HTTPException(400, str(exc)) from exc
     with engine.connect() as conn:
         application = conn.execute(
-            text("SELECT id FROM applications WHERE id=:id"),
-            {"id": application_id},
+            text("SELECT id FROM applications WHERE id=:id AND organization_id=:org"),
+            {"id": application_id, "org": user["organization_id"]},
         ).first()
     if not application:
         raise HTTPException(404, "Application not found")
 
     document_id = str(uuid.uuid4())
-    suffix = Path(file.filename or "upload").suffix.lower() or ".bin"
+    suffix = suffix or ".bin"
     storage_key = f"{document_id}{suffix}"
-    (UPLOAD_DIR / storage_key).write_bytes(content)
+    try:
+        (UPLOAD_DIR / storage_key).write_bytes(encrypt_file_content(content))
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
     sha = extracted["sha256"]
     page_count = len(extracted["pages"])
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO documents
-            (id,application_id,storage_key,filename,sha256,page_count,status,created_at)
-            VALUES (:id,:app,:key,:filename,:sha,:pages,'uploaded',:now)"""), {
+            (id,application_id,storage_key,filename,sha256,page_count,status,organization_id,created_at)
+            VALUES (:id,:app,:key,:filename,:sha,:pages,'uploaded',:org,:now)"""), {
                 "id": document_id, "app": application_id, "key": storage_key,
-                "filename": file.filename, "sha": sha, "pages": page_count, "now": utcnow(),
+                "filename": file.filename, "sha": sha, "pages": page_count,
+                "org": user["organization_id"], "now": utcnow(),
         })
     audit(user["id"], "document.uploaded", "document", document_id, {"filename": file.filename})
     return {"id": document_id, "page_count": page_count}
+
+
+@app.delete("/api/documents/{document_id}")
+def delete_document(document_id: str, request: Request):
+    user = require_role(request, "admin")
+    with engine.begin() as conn:
+        document = conn.execute(text("""SELECT id,storage_key FROM documents
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": document_id, "org": user["organization_id"],
+        }).mappings().first()
+        if not document:
+            raise HTTPException(404, "Document not found")
+        conn.execute(text("DELETE FROM security_findings WHERE document_id=:id"), {"id": document_id})
+        conn.execute(text("DELETE FROM reader_results WHERE document_id=:id"), {"id": document_id})
+        proposal_ids = [
+            row[0] for row in conn.execute(text(
+                "SELECT id FROM action_proposals WHERE document_id=:id"
+            ), {"id": document_id}).all()
+        ]
+        for proposal_id in proposal_ids:
+            conn.execute(text("DELETE FROM approvals WHERE proposal_id=:id"), {
+                "id": proposal_id,
+            })
+        conn.execute(text("DELETE FROM action_proposals WHERE document_id=:id"), {"id": document_id})
+        conn.execute(text("DELETE FROM documents WHERE id=:id AND organization_id=:org"), {
+            "id": document_id, "org": user["organization_id"],
+        })
+    (UPLOAD_DIR / document["storage_key"]).unlink(missing_ok=True)
+    audit(user["id"], "document.deleted", "document", document_id, {})
+    return {"deleted": True, "id": document_id}
 
 
 @app.post("/api/documents/{document_id}/analyse")
 def analyse_document(document_id: str, request: Request):
     user = current_user(request)
     with engine.connect() as conn:
-        doc = conn.execute(text("SELECT * FROM documents WHERE id=:id"), {"id": document_id}).mappings().first()
+        doc = conn.execute(text("""SELECT * FROM documents
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": document_id, "org": user["organization_id"],
+        }).mappings().first()
     if not doc:
         raise HTTPException(404, "Document not found")
     if doc["status"] == "analysed":
         raise HTTPException(409, "Document has already been analyzed")
     with engine.connect() as conn:
         job = conn.execute(text("""SELECT j.* FROM jobs j
-            JOIN applications a ON a.job_id=j.id WHERE a.id=:application_id"""),
-            {"application_id": doc["application_id"]}).mappings().first()
+            JOIN applications a ON a.job_id=j.id
+            WHERE a.id=:application_id AND a.organization_id=:org
+              AND j.organization_id=:org"""),
+            {"application_id": doc["application_id"], "org": user["organization_id"]}).mappings().first()
     if not job:
         raise HTTPException(404, "The document's job rubric was not found")
 
     try:
-        extracted = extract_text(doc["filename"], (UPLOAD_DIR / doc["storage_key"]).read_bytes())
-    except ValueError as exc:
+        encrypted_content = (UPLOAD_DIR / doc["storage_key"]).read_bytes()
+        extracted = extract_text(doc["filename"], decrypt_file_content(encrypted_content))
+    except (ValueError, RuntimeError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
     segments = []
@@ -1747,7 +1990,7 @@ def analyse_document(document_id: str, request: Request):
                 continue
             for page_no, page_text, chunk_no, source_kind, *_ in segments:
                 start = page_text.lower().find(skill.lower())
-                if start >= 0:
+                if start >= 0 and skill_claimed(page_text, skill, start):
                     skills.append(skill)
                     left, right = max(0, start - 90), min(len(page_text), start + len(skill) + 110)
                     evidence.append({
@@ -1788,50 +2031,59 @@ def analyse_document(document_id: str, request: Request):
         for finding in findings:
             conn.execute(text("""INSERT INTO security_findings
                 (id,document_id,label,score,evidence,page_no,chunk_no,source_kind,
-                 source_excerpt,start_char,end_char,created_at)
+                 source_excerpt,start_char,end_char,organization_id,created_at)
                 VALUES (:id,:document,:label,:score,:evidence,:page,:chunk,:kind,
-                 :excerpt,:start,:end,:now)"""), {
+                 :excerpt,:start,:end,:org,:now)"""), {
                     "id": finding["id"], "document": document_id,
                     "label": finding["label"], "score": finding["score"],
                     "evidence": finding["evidence"], "page": finding["page"],
                     "chunk": finding["chunk"], "kind": finding["source_kind"],
                     "excerpt": finding["source_excerpt"],
                     "start": finding["start_char"], "end": finding["end_char"],
+                    "org": user["organization_id"],
                     "now": utcnow(),
             })
-        status_update = conn.execute(text("UPDATE documents SET status='analysed' WHERE id=:id AND status='uploaded'"), {
-            "id": document_id,
+        status_update = conn.execute(text("""UPDATE documents SET status='analysed'
+            WHERE id=:id AND status='uploaded' AND organization_id=:org"""), {
+            "id": document_id, "org": user["organization_id"],
         })
         if status_update.rowcount != 1:
             raise HTTPException(409, "Document is no longer awaiting analysis")
         conn.execute(text("""INSERT INTO reader_results
-            (id,document_id,payload,validation_status,created_at)
-            VALUES (:id,:document,:payload,'valid',:now)"""), {
+            (id,document_id,payload,validation_status,organization_id,created_at)
+            VALUES (:id,:document,:payload,'valid',:org,:now)"""), {
                 "id": reader_id, "document": document_id,
-                "payload": json.dumps(reader_payload), "now": utcnow(),
+                "payload": json.dumps(reader_payload),
+                "org": user["organization_id"], "now": utcnow(),
         })
         conn.execute(text("""UPDATE applications
-            SET extracted_profile=:profile WHERE id=:application"""), {
+            SET extracted_profile=:profile
+            WHERE id=:application AND organization_id=:org"""), {
                 "profile": json.dumps(reader_payload, sort_keys=True),
                 "application": doc["application_id"],
+                "org": user["organization_id"],
         })
         candidate_name = reader_payload.get("candidate_name")
         if isinstance(candidate_name, str) and candidate_name.strip():
             conn.execute(text("""UPDATE applicants
                 SET name=:name
-                WHERE id=(SELECT applicant_id FROM applications WHERE id=:application)
+                WHERE id=(SELECT applicant_id FROM applications
+                          WHERE id=:application AND organization_id=:org)
+                  AND organization_id=:org
                   AND (name='' OR name LIKE '%@%')"""), {
                     "name": candidate_name.strip()[:120],
                     "application": doc["application_id"],
+                    "org": user["organization_id"],
             })
         conn.execute(text("""INSERT INTO action_proposals
             (id,document_id,application_id,action_type,payload,action_hash,policy_status,
-             expires_at,status,created_at)
-            VALUES (:id,:document,:app,:type,:payload,:hash,:policy,:expires,'pending',:now)"""), {
+             expires_at,status,organization_id,created_at)
+            VALUES (:id,:document,:app,:type,:payload,:hash,:policy,:expires,'pending',:org,:now)"""), {
                 "id": proposal_id, "document": document_id, "app": doc["application_id"],
                 "type": action_type, "payload": json.dumps(proposal_payload),
                 "hash": action_hash, "policy": policy_status,
                 "expires": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+                "org": user["organization_id"],
                 "now": utcnow(),
         })
     audit(user["id"], "document.analysed", "document", document_id,
@@ -1853,18 +2105,39 @@ def analyse_document(document_id: str, request: Request):
 
 
 @app.get("/api/documents/{document_id}/analysis")
-def document_analysis(document_id: str):
+def document_analysis(document_id: str, request: Request):
+    user = current_user(request)
+    org_id = user["organization_id"]
     with engine.connect() as conn:
-        doc = conn.execute(text("SELECT * FROM documents WHERE id=:id"), {"id": document_id}).mappings().first()
-        findings = conn.execute(text("SELECT * FROM security_findings WHERE document_id=:id"), {"id": document_id}).mappings().all()
-        reader = conn.execute(text("SELECT * FROM reader_results WHERE document_id=:id"), {"id": document_id}).mappings().first()
-        proposal = conn.execute(text("SELECT * FROM action_proposals WHERE document_id=:id"), {"id": document_id}).mappings().first()
+        doc = conn.execute(text("""SELECT * FROM documents
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": document_id, "org": org_id,
+        }).mappings().first()
+        findings = conn.execute(text("""SELECT * FROM security_findings
+            WHERE document_id=:id AND organization_id=:org"""), {
+                "id": document_id, "org": org_id,
+        }).mappings().all()
+        reader = conn.execute(text("""SELECT * FROM reader_results
+            WHERE document_id=:id AND organization_id=:org"""), {
+                "id": document_id, "org": org_id,
+        }).mappings().first()
+        proposal = conn.execute(text("""SELECT * FROM action_proposals
+            WHERE document_id=:id AND organization_id=:org"""), {
+                "id": document_id, "org": org_id,
+        }).mappings().first()
         job = conn.execute(text("""SELECT j.* FROM jobs j JOIN applications a ON a.job_id=j.id
-            JOIN documents d ON d.application_id=a.id WHERE d.id=:id"""), {"id": document_id}).mappings().first()
+            JOIN documents d ON d.application_id=a.id
+            WHERE d.id=:id AND d.organization_id=:org
+              AND a.organization_id=:org AND j.organization_id=:org"""), {
+                "id": document_id, "org": org_id,
+        }).mappings().first()
     if not doc:
         raise HTTPException(404, "Document not found")
     reader_payload = json.loads(reader["payload"]) if reader else None
-    overall = next((r["label"] for r in findings if r["label"] in ("INJECTION", "MANIPULATION")), "SAFE")
+    labels = {r["label"] for r in findings}
+    overall = "INJECTION" if "INJECTION" in labels else (
+        "MANIPULATION" if "MANIPULATION" in labels else "SAFE"
+    )
     return {
         "findings": [dict(r) for r in findings],
         "reader": reader_payload,
@@ -1971,11 +2244,15 @@ def list_agent_runs(request: Request):
 
 
 @app.get("/api/approvals")
-def list_approvals():
+def list_approvals(request: Request):
+    user = current_user(request)
     with engine.connect() as conn:
         rows = conn.execute(text("""SELECT p.*, d.filename
             FROM action_proposals p LEFT JOIN documents d ON d.id=p.document_id
-            ORDER BY p.created_at DESC""")).mappings().all()
+            WHERE p.organization_id=:org AND d.organization_id=:org
+            ORDER BY p.created_at DESC"""), {
+                "org": user["organization_id"],
+        }).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -1997,7 +2274,10 @@ def decide_approval(
     next_status = "approved" if decision == "approve" else "rejected"
     approval_id = str(uuid.uuid4())
     with engine.begin() as conn:
-        proposal = conn.execute(text("SELECT * FROM action_proposals WHERE id=:id"), {"id": proposal_id}).mappings().first()
+        proposal = conn.execute(text("""SELECT * FROM action_proposals
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": proposal_id, "org": user["organization_id"],
+        }).mappings().first()
         if not proposal:
             raise HTTPException(404, "Proposal not found")
         if proposal["status"] != "pending":
@@ -2005,16 +2285,18 @@ def decide_approval(
         if datetime.fromisoformat(proposal["expires_at"]) < datetime.now(timezone.utc):
             raise HTTPException(409, "Proposal has expired")
         updated = conn.execute(
-            text("UPDATE action_proposals SET status=:status WHERE id=:id AND status='pending'"),
-            {"status": next_status, "id": proposal_id},
+            text("""UPDATE action_proposals SET status=:status
+                WHERE id=:id AND status='pending' AND organization_id=:org"""),
+            {"status": next_status, "id": proposal_id, "org": user["organization_id"]},
         )
         if updated.rowcount != 1:
             raise HTTPException(409, "Proposal is no longer pending")
         conn.execute(text("""INSERT INTO approvals
-            (id,proposal_id,approver_id,decision,action_hash,decided_at)
-            VALUES (:id,:proposal,:approver,:decision,:hash,:now)"""), {
+            (id,proposal_id,approver_id,decision,action_hash,organization_id,decided_at)
+            VALUES (:id,:proposal,:approver,:decision,:hash,:org,:now)"""), {
                 "id": approval_id, "proposal": proposal_id, "approver": user["id"],
-                "decision": decision, "hash": proposal["action_hash"], "now": utcnow(),
+                "decision": decision, "hash": proposal["action_hash"],
+                "org": user["organization_id"], "now": utcnow(),
         })
     event_type = "proposal.approved" if decision == "approve" else "proposal.rejected"
     audit(user["id"], event_type, "action_proposal", proposal_id,
@@ -2024,25 +2306,31 @@ def decide_approval(
 
 class EmailDraftRequest(BaseModel):
     template_id: str
-    recipient: str
+    recipient: str | None = None
     context: dict = Field(default_factory=dict)
 
 
 @app.post("/api/applications/{application_id}/email-drafts")
 def create_email_draft(application_id: str, payload: EmailDraftRequest, request: Request):
+    user = current_user(request)
     allowed_templates = {"follow-up", "interview", "status-update"}
     if payload.template_id not in allowed_templates:
         raise HTTPException(400, "Template ID is not approved")
     with engine.connect() as conn:
-        app_exists = conn.execute(
-            text("SELECT 1 FROM applications WHERE id=:id"), {"id": application_id}
-        ).first()
-    if not app_exists:
+        application = conn.execute(text("""SELECT a.id, p.email
+            FROM applications a JOIN applicants p ON p.id=a.applicant_id
+            WHERE a.id=:id AND a.organization_id=:org"""), {
+                "id": application_id, "org": user["organization_id"],
+        }).mappings().first()
+    if not application:
         raise HTTPException(404, "Application not found")
+    recipient = application["email"]
+    if not recipient:
+        raise HTTPException(422, "The applicant does not have an email address")
     try:
         draft = model_router.draft(
             payload.template_id,
-            payload.recipient,
+            recipient,
             payload.context,
         )
     except RuntimeError as exc:
@@ -2056,38 +2344,45 @@ def create_email_draft(application_id: str, payload: EmailDraftRequest, request:
     with engine.begin() as conn:
         conn.execute(text("""INSERT INTO email_drafts
             (id,application_id,template_id,recipient,subject,body,content_hash,status,
-             approver_id,provider_message_id,created_at)
+             approver_id,provider_message_id,creator_id,organization_id,created_at)
             VALUES (:id,:application,:template,:recipient,:subject,:body,:hash,'pending',
-             NULL,NULL,:now)"""), {
+             NULL,NULL,:creator,:org,:now)"""), {
                 "id": draft_id, "application": application_id,
-                "template": draft.template_id, "recipient": draft.recipient,
+                "template": draft.template_id, "recipient": recipient,
                 "subject": draft.subject, "body": draft.body,
-                "hash": content_hash, "now": utcnow(),
+                "hash": content_hash, "creator": user["id"],
+                "org": user["organization_id"], "now": utcnow(),
         })
-    user = current_user(request)
     audit(user["id"], "email_draft.created", "email_draft", draft_id,
           {"template_id": draft.template_id, "content_hash": content_hash})
     return draft.model_dump() | {"id": draft_id, "content_hash": content_hash, "status": "pending"}
 
 
 @app.get("/api/email-drafts")
-def list_email_drafts():
+def list_email_drafts(request: Request):
+    user = current_user(request)
     with engine.connect() as conn:
         rows = conn.execute(text("""SELECT * FROM email_drafts
-            ORDER BY created_at DESC""")).mappings().all()
+            WHERE organization_id=:org ORDER BY created_at DESC"""), {
+                "org": user["organization_id"],
+        }).mappings().all()
     return [dict(row) for row in rows]
 
 
 @app.post("/api/email-drafts/{draft_id}/approve")
 def approve_email_draft(draft_id: str, request: Request):
-    user = current_user(request)
+    user = require_role(request, "admin")
     with engine.begin() as conn:
-        draft = conn.execute(text("SELECT * FROM email_drafts WHERE id=:id"),
-                             {"id": draft_id}).mappings().first()
+        draft = conn.execute(text("""SELECT * FROM email_drafts
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": draft_id, "org": user["organization_id"],
+        }).mappings().first()
         if not draft:
             raise HTTPException(404, "Email draft not found")
         if draft["status"] != "pending":
             raise HTTPException(409, "Email draft is no longer pending")
+        if draft["creator_id"] == user["id"]:
+            raise HTTPException(403, "Draft creators cannot approve their own drafts")
         expected_hash = hashlib.sha256(json.dumps({
             "template_id": draft["template_id"],
             "subject": draft["subject"],
@@ -2106,10 +2401,13 @@ def approve_email_draft(draft_id: str, request: Request):
 
 
 @app.post("/api/email-drafts/{draft_id}/send")
-def send_email_draft(draft_id: str):
+def send_email_draft(draft_id: str, request: Request):
+    user = current_user(request)
     with engine.begin() as conn:
-        draft = conn.execute(text("SELECT * FROM email_drafts WHERE id=:id"),
-                             {"id": draft_id}).mappings().first()
+        draft = conn.execute(text("""SELECT * FROM email_drafts
+            WHERE id=:id AND organization_id=:org"""), {
+                "id": draft_id, "org": user["organization_id"],
+        }).mappings().first()
         if not draft:
             raise HTTPException(404, "Email draft not found")
         if draft["status"] == "sent":
@@ -2120,9 +2418,14 @@ def send_email_draft(draft_id: str):
 
 
 @app.get("/api/audit-events")
-def audit_events():
+def audit_events(request: Request):
+    user = current_user(request)
     with engine.connect() as conn:
-        rows = conn.execute(text("SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 200")).mappings().all()
+        rows = conn.execute(text("""SELECT * FROM audit_events
+            WHERE organization_id=:org
+            ORDER BY created_at DESC LIMIT 200"""), {
+                "org": user["organization_id"],
+        }).mappings().all()
     return [dict(r) for r in rows]
 
 

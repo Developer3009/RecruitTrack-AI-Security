@@ -1,7 +1,7 @@
 import fitz
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from app import main
 from app.detector import DetectorConfigurationError, KeywordDetector
@@ -158,6 +158,22 @@ def test_email_draft_requires_exact_approval_and_stays_unsent(client, monkeypatc
     created = response.json()
     assert created["status"] == "pending"
 
+    with main.engine.begin() as conn:
+        conn.execute(text("""INSERT INTO users
+            (id,email,password_hash,display_name,role,organization_id,created_at)
+            VALUES (:id,:email,:password,'Second Admin','admin','org-demo-1',:now)"""), {
+                "id": "second-admin",
+                "email": "second-admin@example.test",
+                "password": main.pwd_context.hash("second-admin-password"),
+                "now": main.utcnow(),
+        })
+    second_login = client.post("/api/auth/login", json={
+        "email": "second-admin@example.test",
+        "password": "second-admin-password",
+    })
+    client.headers.update({
+        "Authorization": f"Bearer {second_login.json()['access_token']}",
+    })
     approved = client.post(f"/api/email-drafts/{created['id']}/approve")
     assert approved.status_code == 200
     assert approved.json()["status"] == "approved"

@@ -74,8 +74,10 @@ def test_gmail_oauth_persists_only_encrypted_tokens(mailbox_client, monkeypatch)
         "email": "recruiter@example.test",
         "email_verified": True,
     })
+    revoked = []
+    monkeypatch.setattr(mail_sync, "revoke_google_token", revoked.append)
 
-    start = client.get("/api/oauth/gmail/start")
+    start = client.post("/api/oauth/gmail/start")
     assert start.status_code == 200
     scope = parse_qs(urlparse(start.json()["authorization_url"]).query)["scope"][0]
     assert "gmail.readonly" in scope
@@ -102,6 +104,7 @@ def test_gmail_oauth_persists_only_encrypted_tokens(mailbox_client, monkeypatch)
     assert "encrypted_tokens" not in status
     disconnected = client.delete("/api/mailbox/gmail")
     assert disconnected.status_code == 200
+    assert revoked == ["private-refresh-token"]
     assert client.get("/api/mailbox/status").json()["connected"] is False
 
 
@@ -179,7 +182,9 @@ def test_manual_sync_deduplicates_and_requires_manual_assignment(mailbox_client,
         storage_key = conn.execute(text(
             "SELECT storage_key FROM documents WHERE id=:id"
         ), {"id": assignment.json()["document_id"]}).scalar_one()
-    assert (upload_dir / storage_key).read_bytes() == content
+    assert main.decrypt_file_content(
+        (upload_dir / storage_key).read_bytes()
+    ) == content
 
     analysis = client.post(f"/api/documents/{assignment.json()['document_id']}/analyse")
     assert analysis.status_code == 200
@@ -236,8 +241,18 @@ def test_agent_processes_matched_resume_and_records_checkpoint(mailbox_client, m
 
     synced = client.post("/api/mailbox/gmail/sync")
     assert synced.status_code == 200
-    assert synced.json()["applications_created"] == 1
+    assert synced.json()["applications_created"] == 0
     assert synced.json()["attachments_queued"] == 1
+
+    with engine.connect() as conn:
+        email_id = conn.execute(text(
+            "SELECT id FROM job_application_emails WHERE provider_message_id='agent-message'"
+        )).scalar_one()
+    confirmed = client.post(
+        f"/api/job-application-emails/{email_id}/confirm",
+        json={"job_id": job["id"]},
+    )
+    assert confirmed.status_code == 200
 
     processed = client.post("/api/mailbox/agent/process")
     assert processed.status_code == 200
@@ -337,9 +352,9 @@ def test_sync_suggests_roles_and_requires_confirmation(mailbox_client, monkeypat
     assert synced.json()["messages_scanned"] == 3
     assert synced.json()["application_emails_found"] == 3
     assert synced.json()["job_matches_suggested"] == 1
-    assert synced.json()["application_emails_auto_confirmed"] == 1
-    assert synced.json()["applicants_created"] == 1
-    assert synced.json()["applications_created"] == 1
+    assert synced.json()["application_emails_auto_confirmed"] == 0
+    assert synced.json()["applicants_created"] == 0
+    assert synced.json()["applications_created"] == 0
 
     pending = client.get("/api/job-application-emails").json()
     by_subject = {email["subject"]: email for email in pending}
@@ -352,8 +367,14 @@ def test_sync_suggests_roles_and_requires_confirmation(mailbox_client, monkeypat
             FROM job_application_emails
             WHERE subject='Application for AI Engineer'""")
         ).mappings().first()
-    assert matched["status"] == "confirmed"
-    assert matched["application_id"]
+    assert matched["status"] == "suggested"
+    assert matched["application_id"] is None
+
+    confirmed = client.post(
+        f"/api/job-application-emails/{matched['id']}/confirm",
+        json={"job_id": job["id"]},
+    )
+    assert confirmed.status_code == 200
 
     repeated = client.post(
         f"/api/job-application-emails/{matched['id']}/confirm",

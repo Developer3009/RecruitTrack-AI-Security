@@ -23,6 +23,7 @@ from app.mail_providers import (
     gmail_get_message,
     gmail_list_messages,
     refresh_gmail_access_token,
+    revoke_google_token,
 )
 
 logger = logging.getLogger(__name__)
@@ -107,7 +108,11 @@ def load_gmail_account(engine, encryption_key: str) -> dict | None:
     return {"email": row["email"], "tokens": tokens}
 
 
-def disconnect_gmail(engine) -> None:
+def disconnect_gmail(engine, encryption_key: str) -> None:
+    account = load_gmail_account(engine, encryption_key)
+    refresh_token = account["tokens"].get("refresh_token") if account else None
+    if isinstance(refresh_token, str) and refresh_token:
+        revoke_google_token(refresh_token)
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM mailbox_credentials WHERE provider='gmail'"))
 
@@ -328,18 +333,26 @@ def _match_application_email(
     }
 
 
-def create_applicant_application(conn, sender: str, job_id: str) -> dict | None:
+def create_applicant_application(
+    conn,
+    sender: str,
+    job_id: str,
+    organization_id: str = "org-demo-1",
+) -> dict | None:
     sender_name, sender_email = parseaddr(sender or "")
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", sender_email):
         return None
-    if not conn.execute(text("SELECT 1 FROM jobs WHERE id=:id"), {
-        "id": job_id,
+    if not conn.execute(text(
+        "SELECT 1 FROM jobs WHERE id=:id AND organization_id=:org"
+    ), {
+        "id": job_id, "org": organization_id,
     }).first():
         return None
 
     applicant = conn.execute(text("""SELECT id FROM applicants
-        WHERE lower(email)=lower(:email) ORDER BY created_at LIMIT 1"""), {
-            "email": sender_email,
+        WHERE lower(email)=lower(:email) AND organization_id=:org
+        ORDER BY created_at LIMIT 1"""), {
+            "email": sender_email, "org": organization_id,
     }).mappings().first()
     applicant_created = applicant is None
     if applicant:
@@ -349,19 +362,22 @@ def create_applicant_application(conn, sender: str, job_id: str) -> dict | None:
         fallback_name = sender_email.split("@", 1)[0].replace(".", " ").replace("_", " ")
         candidate_name = (sender_name.strip() or fallback_name).strip()[:120]
         conn.execute(text("""INSERT INTO applicants
-            (id,name,email,phone,status,created_at)
-            VALUES (:id,:name,:email,'','new',:created_at)"""), {
+            (id,name,email,phone,status,organization_id,created_at)
+            VALUES (:id,:name,:email,'','new',:org,:created_at)"""), {
                 "id": applicant_id,
                 "name": candidate_name,
                 "email": sender_email,
+                "org": organization_id,
                 "created_at": datetime.now(timezone.utc).isoformat(),
         })
 
     application = conn.execute(text("""SELECT id FROM applications
         WHERE applicant_id=:applicant AND job_id=:job
+          AND organization_id=:org
         ORDER BY created_at LIMIT 1"""), {
             "applicant": applicant_id,
             "job": job_id,
+            "org": organization_id,
     }).mappings().first()
     application_created = application is None
     if application:
@@ -369,11 +385,12 @@ def create_applicant_application(conn, sender: str, job_id: str) -> dict | None:
     else:
         application_id = str(uuid.uuid4())
         conn.execute(text("""INSERT INTO applications
-            (id,applicant_id,job_id,status,created_at)
-            VALUES (:id,:applicant,:job,'submitted',:created_at)"""), {
+            (id,applicant_id,job_id,status,organization_id,created_at)
+            VALUES (:id,:applicant,:job,'submitted',:org,:created_at)"""), {
                 "id": application_id,
                 "applicant": applicant_id,
                 "job": job_id,
+                "org": organization_id,
                 "created_at": datetime.now(timezone.utc).isoformat(),
         })
     return {
@@ -496,7 +513,6 @@ def sync_gmail(engine, upload_dir: Path, encryption_key: str, initial_days: int)
             raise MailboxError(409, "Connect a Gmail account before syncing")
         try:
             access_token = _refresh_if_needed(engine, encryption_key, account)
-            auto_counts = auto_confirm_matched_application_emails(engine)
             with engine.connect() as conn:
                 email_scan_state = conn.execute(text("""SELECT last_scan_at
                     FROM mailbox_email_scan_state WHERE provider='gmail'""")).mappings().first()
@@ -514,11 +530,9 @@ def sync_gmail(engine, upload_dir: Path, encryption_key: str, initial_days: int)
             job_matches_suggested = 0
             attachments_queued = 0
             attachments_skipped = 0
-            application_emails_auto_confirmed = (
-                auto_counts["application_emails_auto_confirmed"]
-            )
-            applicants_created = auto_counts["applicants_created"]
-            applications_created = auto_counts["applications_created"]
+            application_emails_auto_confirmed = 0
+            applicants_created = 0
+            applications_created = 0
             while True:
                 page = gmail_list_messages(access_token, query, page_token)
                 if not isinstance(page, dict) or not isinstance(page.get("messages", []), list):
@@ -604,7 +618,7 @@ def sync_gmail(engine, upload_dir: Path, encryption_key: str, initial_days: int)
                             storage_key = f"{uuid.uuid4()}{suffix}"
                             file_path = upload_dir / storage_key
                             try:
-                                file_path.write_bytes(content)
+                                file_path.write_bytes(_cipher(encryption_key).encrypt(content))
                             except OSError:
                                 file_path.unlink(missing_ok=True)
                                 raise
@@ -694,32 +708,6 @@ def sync_gmail(engine, upload_dir: Path, encryption_key: str, initial_days: int)
                                     application_emails_found += 1
                                     if match["suggested_job_id"]:
                                         job_matches_suggested += 1
-                                        created = create_applicant_application(
-                                            conn,
-                                            sender,
-                                            match["suggested_job_id"],
-                                        )
-                                        if created:
-                                            conn.execute(text("""UPDATE job_application_emails
-                                                SET status='confirmed',application_id=:application
-                                                WHERE id=:id AND status='suggested'"""), {
-                                                    "application": created["application_id"],
-                                                    "id": email_row_id,
-                                            })
-                                            application_emails_auto_confirmed += 1
-                                            applicants_created += int(
-                                                created["applicant_created"]
-                                            )
-                                            applications_created += int(
-                                                created["application_created"]
-                                            )
-                                            conn.execute(text("""UPDATE resume_review_queue
-                                                SET application_id=:application
-                                                WHERE provider_message_id=:message
-                                                  AND status='pending_review'"""), {
-                                                    "application": created["application_id"],
-                                                    "message": message_id,
-                                            })
                     except (MailboxError, httpx.HTTPError, OSError, TypeError, ValueError, SQLAlchemyError):
                         for item in queued_files:
                             item["file_path"].unlink(missing_ok=True)

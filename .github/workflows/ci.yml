@@ -11,23 +11,31 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: backend/requirements.lock.txt
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install backend dependencies
-        run: python -m pip install -r backend/requirements.txt
+        run: python -m pip install -r backend/requirements.lock.txt
       - name: Run backend tests
         run: cd backend && PYTHONPATH=. pytest -q
       - name: Run detector evaluation
         run: python backend/evals/run_eval.py
+      - name: Run security suite
+        env:
+          DEMO_MODE: "true"
+          JWT_SECRET: "ci-test-jwt-secret-with-enough-length"
+          MAIL_TOKEN_ENCRYPTION_KEY: "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+        run: python security_test_data/run_security_suite.py
       - name: Install frontend dependencies
         run: cd frontend && npm ci
       - name: Lint frontend
         run: cd frontend && npm run lint
+      - name: Test frontend
+        run: cd frontend && npm test
       - name: Build frontend
         run: cd frontend && npm run build

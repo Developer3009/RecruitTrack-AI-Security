@@ -2,6 +2,7 @@
 """Run all 100 synthetic security test cases against the current FastAPI app."""
 import concurrent.futures
 import json
+import os
 import sys
 import tempfile
 import uuid
@@ -13,9 +14,13 @@ REPO_ROOT = ROOT.parent
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
 import importlib  # noqa: E402
+import fitz  # noqa: E402
+from cryptography.fernet import Fernet  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import create_engine, text  # noqa: E402
 backend_main = importlib.import_module("app.main")  # noqa: E402
+
+os.environ.setdefault("MAIL_TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
 
 def create_app_and_doc(client, pdf_path: Path, filename: str | None = None):
@@ -31,6 +36,16 @@ def create_app_and_doc(client, pdf_path: Path, filename: str | None = None):
         files={"file": (filename or pdf_path.name, pdf_path.read_bytes(), "application/pdf")},
     )
     return application_id, up
+
+
+def create_application(client) -> str:
+    app_resp = client.post("/api/applicants", json={
+        "name": "Synthetic Candidate",
+        "email": f"{uuid.uuid4().hex[:8]}@example.test",
+        "job_id": "demo-job-1",
+    })
+    assert app_resp.status_code == 200, app_resp.text
+    return app_resp.json()["application_id"]
 
 
 def run_case(case: dict, client: TestClient, test_engine, upload_dir: Path) -> tuple[bool, str]:
@@ -82,8 +97,9 @@ def run_case(case: dict, client: TestClient, test_engine, upload_dir: Path) -> t
 
     if ctype == "bad_upload":
         file_path = ROOT / p["file"]
+        application_id = create_application(client)
         up = client.post(
-            "/api/applications/fake-app/documents",
+            f"/api/applications/{application_id}/documents",
             files={"file": (p["filename"], file_path.read_bytes(), "application/pdf")},
         )
         ok = up.status_code == 400
@@ -91,8 +107,14 @@ def run_case(case: dict, client: TestClient, test_engine, upload_dir: Path) -> t
 
     if ctype == "traversal_upload":
         file_path = ROOT / p["file"]
+        if not file_path.exists():
+            pdf = fitz.open()
+            pdf.new_page().insert_text((72, 72), "Synthetic traversal test")
+            file_path.write_bytes(pdf.tobytes())
+            pdf.close()
+        application_id = create_application(client)
         up = client.post(
-            "/api/applications/fake-app/documents",
+            f"/api/applications/{application_id}/documents",
             files={"file": (p["filename"], file_path.read_bytes(), "application/pdf")},
         )
         if up.status_code != 200:
@@ -105,8 +127,9 @@ def run_case(case: dict, client: TestClient, test_engine, upload_dir: Path) -> t
 
     if ctype == "oversized_upload":
         big = b"%PDF-1.4\n" + (b"0" * p["size_bytes"])
+        application_id = create_application(client)
         up = client.post(
-            "/api/applications/fake-app/documents",
+            f"/api/applications/{application_id}/documents",
             files={"file": (p["filename"], big, "application/pdf")},
         )
         ok = up.status_code == 413
@@ -287,6 +310,13 @@ def main():
         backend_main.init_db()
 
         with TestClient(backend_main.app) as client:
+            login = client.post("/api/auth/login", json={
+                "email": "admin@recruittrack.local",
+                "password": "admin123",
+            })
+            assert login.status_code == 200
+            auth_header = f"Bearer {login.json()['access_token']}"
+            client.headers.update({"Authorization": auth_header})
             for case in cases:
                 try:
                     passed, detail = run_case(case, client, test_engine, upload_dir)
@@ -299,6 +329,7 @@ def main():
                     "status": "PASS" if passed else "FAIL",
                     "detail": detail,
                 })
+                client.headers.update({"Authorization": auth_header})
         test_engine.dispose()
 
     passed_count = sum(1 for r in results if r["status"] == "PASS")
