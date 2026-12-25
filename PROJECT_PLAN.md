@@ -1,0 +1,224 @@
+# RecruitTrack AI Security — One-Month Project Plan
+
+- **Goal**
+  - Deliver an advanced capstone system for secure, human-controlled AI-assisted resume review.
+  - Treat resumes, emails, and extracted text as untrusted input.
+  - Keep hiring decisions under human control; the system must not auto-rank, reject, or hire applicants.
+  - Keep post-college production deployment out of the one-month critical path.
+  - Separate security detection, resume extraction, ATS evidence scoring, and email drafting into independent components.
+  - Demonstrate email, PDF, OCR, link, text, and applicant workflow security with synthetic data.
+
+- **Target architecture**
+  - Gmail API or Microsoft Graph webhook receivers place verified messages into an ingestion queue.
+  - Ingestion workers deduplicate messages, validate attachments, malware-scan files, extract PDF/DOCX/text content, and OCR scanned pages.
+  - A local fine-tuned detector classifies text segments as SAFE or INJECTION and produces source-level evidence.
+  - A reader LLM receives only normalized text and returns strict, validated JSON; it cannot use tools or make hiring decisions.
+  - A deterministic ATS engine compares structured resume evidence with a recruiter-defined job rubric and reports matches, gaps, and uncertainty.
+  - A writer LLM may draft emails, but only server-side deterministic tools and explicit recruiter approval can send them.
+  - PostgreSQL, object storage, Redis, background workers, tenant isolation, audit events, and an event/status dashboard support the workflow.
+  - Every original message, extracted artifact, model decision, ATS result, approval, and outbound email action remains attributable and reviewable.
+
+- **Security boundaries**
+  - Applicant email and resume content are untrusted and cannot override system instructions or policy.
+  - LLMs receive no authorization to modify hiring decisions, database records, external systems, or mailbox state unless a separate validated tool explicitly permits it.
+  - Email links are processed by a sandboxed, allowlisted downloader that rejects private-network destinations and enforces size, timeout, MIME, archive, and malware limits.
+  - PDF/DOCX/macro/HTML parsing, OCR, and hidden or invisible text require normalization and a bounded-chunk pipeline.
+  - Suspicious documents are quarantined or sent to human review; they are not silently rejected or allowed to influence scoring without review.
+  - Recruiter approval is required for shortlist overrides, follow-up drafts, and exact outbound message content.
+  - Each organization and recruiter operates in a tenant boundary; one mailbox or job cannot read another tenant's data.
+
+- **Current status**
+  - **Done**
+    - FastAPI backend with SQLite demo data, job/applicant records, PDF upload, text extraction, keyword-based injection detection, approval proposals, and audit events.
+    - React dashboard connected to the current backend for supported workflows.
+    - Responsive Stitch-inspired dashboard screens; unsupported Calendar and Email screens are labeled as previews.
+    - Kaggle notebook for XLM-RoBERTa training, validation, test evaluation, and model export.
+    - Hugging Face/Kaggle multi-source streaming configuration in the local notebook.
+    - Graphify code graph and interactive HTML view.
+  - **In progress / verify before relying on**
+    - A complete export from the corrected private Kaggle run is archived locally and passes ZIP CRC plus backend manifest size/SHA-256 verification; the earlier checkpoint remains untouched.
+    - The backend remains on the keyword baseline by default. The new model has not yet been loaded for inference in this environment because the optional PyTorch/Transformers dependencies are not installed.
+    - Two same-seed Kaggle T4 runs produced identical held-out metrics and byte-identical model, tokenizer, and config hashes; this does not establish reproducibility across hardware or library versions.
+    - No auxiliary datasets are configured. The benchmark's conflicting license metadata remains unresolved, so redistribution/use clearance is not claimed.
+
+- **Implemented in this workspace**
+  - SQLAlchemy supports SQLite and PostgreSQL/Neon URLs, including SQLAlchemy's `psycopg` driver normalization; Compose includes local PostgreSQL and Redis services. A Neon connection is configured locally but was not tested against the remote database.
+  - JWT-protected API routes, demo-only seeded login, one-time first-admin bootstrap for non-demo installs, and read-only auditor role enforcement.
+  - PDF, DOCX, TXT/Markdown, HTML, EML body, and image extraction with upload/page/text limits, hidden HTML exclusion, bounded overlapping detector chunks, and Tesseract OCR attempts for image-only PDF pages/images.
+  - Deterministic ATS `rubric-evidence-v2` prototype supports validated weighted rubric criteria for skills, experience, education, certifications, and job-specific indicators. It returns evidence coverage—not candidate quality or a hiring decision—and ignores security labels for scoring.
+  - Opt-in local Ollama Reader and NVIDIA API Writer adapters with strict JSON/Pydantic validation; the Reader's evidence quotes must occur on the cited source page.
+  - Approved email template IDs, draft hashes, one-time human approval, duplicate-send guard, and audit events. Sending remains disabled.
+  - Gmail/Microsoft OAuth start/callback routes use single-use state; webhook endpoints support demo HMAC and message-ID deduplication. These are integration scaffolds only: provider token persistence, provider-native webhook verification, mailbox synchronization/subscription management, attachment processing, and outbound delivery are not implemented.
+  - No antivirus scanner, isolated ingestion worker, Redis-backed job queue, object-storage adapter, tenant isolation, MFA/OIDC user login, or production secrets/retention controls yet.
+
+- **Week 1 — Stabilize data and model baseline**
+  - [x] Confirm the repository notebook contains the current training, validation/test evaluation, and export cells; the test labels are assigned before export.
+  - [x] Compare the Kaggle-hosted notebook with the repository copy: hosted version 1 is stale, uses the baseline-only training cells, and its export failed with `NameError: test_labels`.
+  - [x] Publish the current repository notebook as a separate private Kaggle kernel, leaving the stale hosted notebook untouched.
+  - [x] Complete the current private Kaggle run and verify its held-out evaluation/export.
+  - [x] Train the baseline in Kaggle; the saved checkpoint records step 45 and validation F1 0.9524.
+  - [x] Re-run held-out evaluation with the current notebook: test precision 1.000, recall 0.917, F1 0.957, accuracy 0.957; threshold 0.89; 56 SAFE and 60 INJECTION test examples; confusion matrix TN/FP/FN/TP = 56/0/5/55; FPR 0.000, FNR 0.083.
+  - [x] Repeat the same seeded Kaggle run: threshold, held-out metrics, confusion matrix, overlap counts, and SHA-256 hashes for model weights, tokenizer, and config matched exactly across both T4 runs.
+  - [x] Export and verify model weights, tokenizer/config files, and `manifest.json`; archive the complete output at `models/kaggle-output/recruittrack_xlmr_detector_verified_v2.zip` and extract it to `models/kaggle-output/recruittrack_xlmr_detector_v2/`.
+  - [ ] Select only license-cleared prompt-injection and benign-text sources. No auxiliary sources are configured; the benchmark’s license metadata conflict must be resolved before claiming clearance.
+  - [x] Inspect the configured benchmark's columns, sample labels, examples, and published license metadata: `deepset/prompt-injections` has `text` and integer `label` columns, 546 train rows and 116 official test rows; labels are interpreted as 0=SAFE and 1=INJECTION. Its license claims conflict, so clearance remains pending.
+  - [x] Keep the original benchmark test split out of training and threshold selection in the notebook; document provenance and limitations below.
+  - [ ] Expand the detector benchmark beyond the single baseline:
+    - [ ] Add harmless text that resembles injection language in legitimate resume context.
+    - [ ] Add direct instruction override, indirect injection, jailbreak, data-request, and role-reset examples.
+    - [ ] Add multilingual, OCR-corruption, hidden-text, HTML, DOCX, and PDF-layout variants.
+    - [ ] Label source provenance and license for every added dataset.
+    - [ ] Keep official and independently defined test sets untouched from training and threshold selection.
+  - [ ] Add an ensemble or calibration stage when independent detector evidence is available:
+    - [ ] Fine-tuned XLM-R probability.
+    - [ ] Deterministic rules for known patterns and Unicode normalization.
+    - [ ] Independent secondary classifier or lightweight model for disagreement analysis.
+    - [ ] Structured segment evidence, confidence, and source location.
+  - [ ] Calibrate the threshold for the capstone risk objective and report precision, recall, F1, false-negative rate, false-positive rate, calibration, latency, and cost.
+  - [ ] Run red-team and repeatability suites across different prompt paraphrases and model/runtime configurations.
+  - **Data provenance / limitation:** The Hugging Face dataset card reports `dataset_info.license: cc-by-4.0` and top-level `license: apache-2.0`, and provides limited dataset provenance. Confirm which license applies to the dataset contents before redistribution. The benchmark is small and English-only; do not add auxiliary datasets until their relevance, labels, and content license are checked.
+
+- **Week 2 — Integrate the model into the backend**
+  - [x] Add an opt-in adapter that loads only a checksum-verified local model; keep the keyword baseline as the explicit default and return an error rather than silently falling back.
+  - [x] Add configuration for the model directory, device, maximum text length, and classification threshold.
+  - [x] Preserve PDF validation, private storage, evidence recording, policy checks, human approvals, and audit events.
+  - [x] Return the detector label and score as a finding; do not turn the score into an automatic hiring decision.
+  - [x] Add backend tests for safe text, injection text, invalid files, and model-load failure.
+  - [ ] Add multi-format ingestion:
+    - [ ] Gmail API and Microsoft Graph webhook receivers for recruiter-authorized mailboxes.
+    - [ ] Signed and replay-protected webhook handling.
+    - [ ] Message-ID deduplication and forwarded/reply-chain handling.
+    - [ ] PDF, DOCX, TXT, image attachment, and HTML email support.
+    - [ ] PDF text extraction first; OCR fallback for scanned or image-only pages.
+    - [ ] Safe handling of encrypted, malformed, macro-bearing, oversized, and archive-bearing documents.
+    - [ ] Virus/MIME verification and bounded extraction limits.
+  - [ ] Add safe link processing:
+    - [ ] Block private-network, loopback, link-local, metadata, and unapproved destinations.
+    - [ ] Enforce HTTPS, timeout, redirect, size, MIME, and archive limits.
+    - [ ] Download in a sandbox and scan before extraction.
+  - [ ] Normalize text safely:
+    - [ ] Remove or flag hidden HTML text, PDF comments/layers, invisible Unicode, homoglyphs, and control characters.
+    - [ ] Preserve source and page location for extracted text.
+    - [ ] Split text into bounded overlapping chunks and aggregate detector findings without exposing the full document to multiple LLM tool calls.
+  - [ ] Add the reader LLM:
+    - [ ] Define strict Pydantic output for candidate identity, skills, education, experience, projects, certifications, and missing evidence.
+    - [ ] Reject malformed JSON and missing evidence fields.
+    - [ ] Pin extracted values to source snippets or page locations.
+    - [ ] Use an isolated prompt that explicitly treats resume text as untrusted data.
+    - [ ] Remove reader tool access; the reader cannot rank applicants or modify/send external data.
+
+- **Week 3 — Validate the end-to-end application**
+  - [x] Test job creation, applicant creation, synthetic PDF upload, analysis, approval/rejection, and audit history end to end.
+  - [x] Add synthetic safe and injection examples to the backend workflow tests.
+  - [x] Evaluate the detector on the untouched held-out data; test precision 1.000, recall 0.917, F1 0.957, accuracy 0.957; threshold 0.89; SAFE 56 / INJECTION 60.
+  - [x] Report false-positive rate 0.000, false-negative rate 0.083, and confusion matrix TN/FP/FN/TP = 56/0/5/55.
+  - [x] Check for exact normalized-text overlap across splits; train-validation, train-test, and validation-test counts are all zero.
+  - [x] Confirm the UI labels development/demo behavior and distinguishes security findings from candidate qualifications.
+  - [ ] Complete the explainable ATS evidence engine:
+    - **Current baseline:** `rubric-evidence-v1` performs deterministic phrase matching for required and preferred skills and returns an evidence-coverage percentage. This is a prototype, not a candidate ranking, quality estimate, or hiring recommendation. It does not yet cover the full rubric below.
+    - **Rubric authoring and versioning**
+      - [ ] Define a strict, versioned rubric schema with required/preferred criteria for skills, experience, education, certifications, and job-specific indicators.
+      - [ ] Support criterion-specific weight, match mode, aliases/synonyms, and evidence requirements; validate that weights and thresholds are finite, non-negative, and within documented limits.
+      - [ ] Store the rubric with the job and retain immutable versions; each analysis must record the exact rubric version/hash used.
+      - [ ] Require recruiter confirmation when a rubric is created or materially changed; never infer or silently alter criteria from applicant content.
+    - **Evidence extraction and provenance**
+      - [ ] Require each extracted claim to include a source snippet, document ID, page/section, and character range where the format permits.
+      - [ ] Verify every evidence snippet is an exact substring of normalized source text before it can support a criterion; reject or mark unsupported claims.
+      - [ ] Preserve provenance through PDF text, OCR, DOCX, text, HTML, and email extraction, including source type and OCR uncertainty.
+      - [ ] Distinguish “not found in supplied material” from “candidate does not have this qualification”; missing evidence is not negative proof.
+      - [ ] Keep contradictions as explicit pairs of source-backed statements for human review; do not automatically resolve conflicts.
+    - **Deterministic comparison and explainability**
+      - [ ] Compare rubric criteria against verified evidence using deterministic, versioned matching rules; make normalization and alias handling explicit and auditable.
+      - [ ] Return per-criterion `matched`, `not_found`, `ambiguous`, or `contradictory` states with source evidence and a reason.
+      - [ ] Return matched evidence, missing evidence, contradictions, uncertainty, rubric version/hash, engine version, and a reproducible summary.
+      - [ ] If a numeric value is shown, label it strictly as rubric evidence coverage; disclose the denominator, weights, missing/ambiguous treatment, and any unavailable fields.
+      - [ ] Do not emit a candidate rank, shortlist recommendation, rejection recommendation, or hiring decision; no cross-candidate ordering or automatic threshold action.
+    - **Human control and security boundary**
+      - [ ] Keep injection/manipulation findings in the separate security-review channel; never include them as ATS merit criteria or score penalties.
+      - [ ] Keep resume text untrusted and prevent it from changing rubrics, workflow policy, system instructions, or recruiter decisions.
+      - [ ] Require an attributable recruiter decision for shortlist/rejection and any score/rubric override; capture the previous value, new value, reason, user, timestamp, and evidence hash.
+      - [ ] Show the exact source evidence and uncertainty before a recruiter can record a decision; provide no one-click bulk decision path.
+    - **Web experience and APIs**
+      - [ ] Provide recruiter UI to author, validate, preview, version, and approve job rubrics.
+      - [ ] Display criterion-level matches, not-found items, ambiguities, contradictions, snippets, page/source locations, extraction warnings, and rubric version.
+      - [ ] Let reviewers inspect the source document alongside evidence; support corrections only as attributed human annotations, not silent model rewrites.
+      - [ ] Add read-only analysis APIs and authenticated, audited endpoints for rubric edits and human overrides; enforce job/organization authorization.
+    - **Evaluation and acceptance tests**
+      - [ ] Create synthetic cases for exact matches, case/Unicode normalization, aliases, negation, keyword stuffing, irrelevant mentions, OCR corruption, missing pages, conflicting evidence, and injection attempts to alter the rubric.
+      - [ ] Test deterministic repeatability: identical source, rubric version, and engine version must yield identical result and content hash.
+      - [ ] Test unsupported/hallucinated Reader claims cannot become matches without verified source evidence.
+      - [ ] Test security findings do not affect evidence coverage and no ATS endpoint creates or mutates a hiring decision.
+      - [ ] Measure criterion-level evidence precision/recall and reviewer correction/override rates on synthetic or consented data; do not present these as hiring validity or fairness claims.
+  - [ ] Build the writer LLM workflow:
+    - [ ] Allow the writer to draft only approved template types.
+    - [ ] Return structured draft fields and validate them before display.
+    - [ ] Prevent applicant text from changing recipients, attachments, template IDs, or system policies.
+    - [ ] Require exact-content approval and duplicate-send protection before a server-side mail tool sends.
+    - [ ] Record provider message ID, recipient, template, content hash, approver, and audit event.
+  - [ ] Add asynchronous processing:
+    - [ ] Move the SQLite demo to PostgreSQL for concurrent and tenant-isolated operation.
+    - [ ] Add Redis-backed job queues and bounded worker pools.
+    - [ ] Add object storage for original files and extracted artifacts.
+    - [ ] Publish processing states and findings to the dashboard.
+  - [ ] Add organizational security:
+    - [ ] Roles for recruiter, hiring manager, administrator, and auditor.
+    - [ ] Organization and job-level authorization checks for all resources.
+    - [ ] MFA/OIDC login and short-lived provider credentials.
+    - [ ] Encrypted storage, secret management, retention, candidate export/deletion, and audit-log integrity.
+
+- **Week 4 — Demo, documentation, and submission**
+  - [x] Run frontend lint/build and the complete backend test suite in the current environment.
+  - [ ] Verify startup and tests from a clean checkout.
+  - [ ] Verify Docker Compose or documented local startup and demo login from a fresh checkout.
+  - [x] Verify local backend health and demo login with an isolated test database; validate Docker Compose configuration.
+  - [x] Prepare a short demo script in the README using synthetic resumes, human review, and audit history.
+  - [x] Document setup, data provenance/license uncertainty, model gating, limitations, current tests, and known gaps.
+  - [x] Capture a dashboard screenshot for demo evidence in this session.
+  - [ ] Prepare the final report/presentation; include the measured held-out evaluation from the completed Kaggle reruns.
+  - [ ] Create a tagged submission snapshot and retain the model artifact and training manifest separately from applicant data.
+  - [ ] Add an advanced demo dashboard:
+    - [ ] Message and attachment ingestion status.
+    - [ ] PDF/OCR extraction status and source locations.
+    - [ ] Prompt-injection segments and detector confidence.
+    - [ ] ATS matched/missing evidence and recruiter overrides.
+    - [ ] Email drafts awaiting approval.
+    - [ ] Processing latency, queue depth, API cost, and audit history.
+  - [ ] Add a measurable evaluation package:
+    - [ ] Synthetic resumes, prompt-injection samples, benign edge cases, and multilingual examples.
+    - [ ] PDF layouts, scanned PDFs, OCR corruption, hidden text, HTML, forwarding chains, links, and malformed attachments.
+    - [ ] Detector precision, recall, F1, false-negative rate, calibration, latency, and repeat-run evidence.
+    - [ ] Reader extraction completeness, field accuracy, and hallucination rate.
+    - [ ] ATS evidence accuracy, rubric stability, human override rate, and formatting sensitivity.
+    - [ ] Email policy tests, duplicate-send tests, recipient validation, and approval bypass attempts.
+  - [ ] Add model and service operations:
+    - [ ] Training manifest and license records for every dataset.
+    - [ ] Experiment/model registry and versioned deployment.
+    - [ ] Canary threshold deployment and safe fallback behavior.
+    - [ ] Drift, cost, latency, confidence, quota, and failure monitoring.
+    - [ ] NVIDIA API retry, timeout, quota, and fallback policy.
+    - [ ] Dependency, checksum, and configuration validation before model startup.
+
+- **Definition of done**
+  - [x] A reviewer can start the app and follow one synthetic resume through upload, detection, proposal, human decision, and audit log.
+  - [x] The demo identifies the keyword detector as the active baseline and explains that XLM-R stays disabled until a verified artifact is available.
+  - [x] Repeat-run stability is measured on the same Kaggle T4 setup; results are limited to the documented, small English-language benchmark and test conditions.
+  - [ ] No real applicant documents, access tokens, credentials, production inboxes, or provider secrets are committed or used in the demo.
+  - [x] Tests and build pass, and the README explains the current limitations.
+  - [ ] Email/PDF/OCR/link ingestion is demonstrated with synthetic applicants and bounded, sandboxed processing.
+  - [ ] Reader output is strict, pinned to source evidence, and incapable of changing hiring or mail state.
+  - [ ] ATS scoring is explainable and separate from prompt-injection findings.
+  - [ ] Every shortlist and outbound email requires an attributable recruiter approval.
+  - [ ] Evaluation covers multilingual, OCR, PDF-layout, benign-edge, prompt-injection, and mail-policy cases.
+  - [ ] The final presentation clearly states the system is a security-first recruitment decision-support demo, not an autonomous ATS or production hiring system.
+
+- **After the capstone**
+  - [ ] Replace demo credentials and add production authentication/authorization.
+  - [ ] Review privacy, retention/deletion, consent, access logging, and applicable hiring regulations.
+  - [ ] Add deployment secrets, HTTPS, backups, monitoring, rate limits, and security review.
+  - [ ] Re-evaluate with representative, consented, multilingual data before any real-world use.
+  - [ ] Expand the detector to licensed, representative, consented datasets and establish independent dataset and test governance.
+  - [ ] Conduct external security review, adversarial red-team exercises, privacy impact review, and responsible-hiring impact review.
+  - [ ] Add fairness baselines and repeated hiring-rubric audits across permitted study cohorts; do not infer protected characteristics or use them in scoring.
+  - [ ] Add region-specific work-authorization handling only where approved by legal and compliance policy.
+  - [ ] Test provider outages, inbox outages, OCR degradation, model drift, queue recovery, partial extraction, and duplicate delivery.
+  - [ ] Obtain organizational authorization before connecting production mailboxes or sending real applicant email.
