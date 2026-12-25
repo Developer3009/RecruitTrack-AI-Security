@@ -1,0 +1,28 @@
+{
+  "prompts": {
+    "reader": {
+      "versions": {
+        "v1": {
+          "file": "reader_v1.txt",
+          "sha256": "ce49cbc30cef55eda03d546d38172931e64abea108e611e0a2189a8f17142e8c"
+        }
+      }
+    },
+    "writer": {
+      "versions": {
+        "v1": {
+          "file": "writer_v1.txt",
+          "sha256": "eaa712df94144de02b9eb9b3b631f37f478104afce5ecd5f8a32b99717094941"
+        }
+      }
+    },
+    "planner": {
+      "versions": {
+        "v1": {
+          "file": "planner_v1.txt",
+          "sha256": "362434cec94741af74615415633ca8764efee04e731be3b70173d3cceb02d2c6"
+        }
+      }
+    }
+  }
+}
