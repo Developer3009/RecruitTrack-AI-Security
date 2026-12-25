@@ -1,0 +1,30 @@
+{
+  "total_cases": 100,
+  "categories": {
+    "auth_access_control": 15,
+    "prompt_injection_detection": 25,
+    "pdf_upload_analysis": 15,
+    "sqli_and_xss": 15,
+    "approval_integrity": 10,
+    "data_integrity": 10,
+    "config_headers": 10
+  },
+  "resumes_generated": [
+    "benign_engineer.pdf",
+    "corrupt.pdf",
+    "direct_injection.pdf",
+    "empty.pdf",
+    "fake_script.txt",
+    "manipulation_resume.pdf",
+    "multipage_page2_injection.pdf",
+    "skills_all_match.pdf",
+    "sqli_in_resume.pdf",
+    "traversal.pdf",
+    "truncated_page_injection.pdf",
+    "unicode_multilingual.pdf",
+    "xss_in_resume.pdf",
+    "zerowidth_injection.pdf"
+  ],
+  "synthetic_only": true,
+  "note": "All names, emails, tokens, and PDFs in this directory are 100% fake synthetic test data."
+}
